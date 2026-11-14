@@ -21,3 +21,17 @@ end, {
         return { 'on', 'off', 'toggle', 'now', 'status', 'autosave' }
     end,
 })
+
+vim.api.nvim_create_user_command('TickTick', function(opts)
+    local m = require('obsidian_sync')
+    if not m._initialized() then
+        m.setup()
+    end
+    require('obsidian_sync.ticktick').command(opts)
+end, {
+    nargs = '*',
+    desc = 'Convierte la nota abierta en una tarea de TickTick, la completa o trae sus cambios',
+    complete = function()
+        return require('obsidian_sync.ticktick').subcommands
+    end,
+})

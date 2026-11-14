@@ -26,6 +26,8 @@ M.defaults = {
         -- También mientras escribes en modo insertar (si no, solo al salir o en modo normal)
         insert = true,
     },
+    -- Integración con TickTick (atajo, selectores y opciones en obsidian_sync.ticktick). false para desactivarla.
+    ticktick = {},
 }
 
 M.config = vim.deepcopy(M.defaults)
@@ -137,6 +139,11 @@ local function do_autosave(buf)
     end
 end
 
+--- Guarda el buffer como lo haría el autoguardado (sin autocomandos de escritura).
+function M.save(buf)
+    do_autosave(buf)
+end
+
 local function schedule_autosave(buf)
     local cfg = M.config.autosave
     if not (M.config.enabled and cfg.enabled) then
@@ -223,6 +230,9 @@ end
 function M.setup(opts)
     M.config = vim.tbl_deep_extend('force', vim.deepcopy(M.defaults), opts or {})
     initialized = true
+    if M.config.ticktick ~= false then
+        require('obsidian_sync.ticktick').setup(M.config.ticktick)
+    end
     if M.config.enabled then
         M.enable()
     end
