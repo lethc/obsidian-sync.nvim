@@ -1,5 +1,5 @@
 -- TickTick desde Neovim: convierte la nota abierta en una tarea (o la vincula con una existente), la
--- completa y trae sus cambios. Se invoca con un atajo (por defecto <leader>nk) o con :TickTick.
+-- completa y trae sus cambios. Se invoca con un atajo (por defecto <leader>nt) o con :TickTick.
 --
 -- Esta capa solo conversa con el usuario (selectores y entradas) y aplica al buffer la edición mínima que
 -- devuelve el CLI. La lógica real vive en el núcleo compartido con Obsidian, así que las dos puntas se
@@ -19,7 +19,7 @@ local M = {}
 M.defaults = {
     enabled = true,
     -- Atajo que abre el menú de TickTick. false para no definir ninguno.
-    keymap = '<leader>nk',
+    keymap = '<leader>nt',
     -- "auto" usa Snacks, si no Telescope, si no vim.ui.select. También: "snacks", "telescope", "builtin".
     picker = 'auto',
     -- Ejecutable de Node.js
