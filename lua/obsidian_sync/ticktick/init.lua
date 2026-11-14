@@ -55,9 +55,12 @@ local function note_context(buf)
     }
 end
 
+M.note_context = note_context
+
 --- Aplica la edición del CLI al buffer, solo si las líneas que cambia siguen siendo las mismas que cuando
---- se pidió. Si el usuario tocó el frontmatter mientras se esperaba a TickTick, no se pisa nada.
-function M.apply_edit(ctx, edit)
+--- se pidió. Si el usuario tocó esas líneas mientras se esperaba (a TickTick o a otro servicio, que se indica
+--- en `esperando`), no se pisa nada.
+function M.apply_edit(ctx, edit, esperando)
     local buf = ctx.buf
     if not vim.api.nvim_buf_is_valid(buf) then
         return false, 'el buffer ya no existe'
@@ -67,7 +70,7 @@ function M.apply_edit(ctx, edit)
     local ancla_actual = vim.api.nvim_buf_get_lines(buf, edit.startLine, edit.startLine + 1, false)[1]
     local ancla_previa = ctx.lines[edit.startLine + 1]
     if not vim.deep_equal(actual, esperado) or ancla_actual ~= ancla_previa then
-        return false, 'la nota cambió mientras se esperaba a TickTick'
+        return false, 'la nota cambió mientras se esperaba a ' .. (esperando or 'TickTick')
     end
     vim.api.nvim_buf_set_lines(buf, edit.startLine, edit.endLine, false, edit.lines)
     return true
@@ -81,6 +84,9 @@ local function guardar_si_corresponde(buf)
     end
     return false
 end
+
+--- Guarda el buffer si el autoguardado está activo. Devuelve true si lo guardó.
+M.save_buffer = guardar_si_corresponde
 
 local function fail(err)
     ui.notify((err and err.message) or tostring(err), ERROR)

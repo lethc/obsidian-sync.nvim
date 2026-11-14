@@ -28,6 +28,8 @@ M.defaults = {
     },
     -- Integración con TickTick (atajo, selectores y opciones en obsidian_sync.ticktick). false para desactivarla.
     ticktick = {},
+    -- Flashcards con IA (OpenRouter): atajo y opciones en obsidian_sync.flashcards. false para desactivarlas.
+    flashcards = {},
 }
 
 M.config = vim.deepcopy(M.defaults)
@@ -232,6 +234,9 @@ function M.setup(opts)
     initialized = true
     if M.config.ticktick ~= false then
         require('obsidian_sync.ticktick').setup(M.config.ticktick)
+    end
+    if M.config.flashcards ~= false then
+        require('obsidian_sync.flashcards').setup(M.config.flashcards)
     end
     if M.config.enabled then
         M.enable()

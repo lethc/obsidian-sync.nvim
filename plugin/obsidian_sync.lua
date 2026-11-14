@@ -35,3 +35,17 @@ end, {
         return require('obsidian_sync.ticktick').subcommands
     end,
 })
+
+vim.api.nvim_create_user_command('Flashcards', function(opts)
+    local m = require('obsidian_sync')
+    if not m._initialized() then
+        m.setup()
+    end
+    require('obsidian_sync.flashcards').command(opts)
+end, {
+    nargs = '*',
+    desc = 'Genera flashcards de la nota abierta con IA (OpenRouter) y las guarda en la nota',
+    complete = function()
+        return require('obsidian_sync.flashcards').subcommands
+    end,
+})

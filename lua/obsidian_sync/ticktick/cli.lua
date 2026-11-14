@@ -16,12 +16,13 @@ function M.script()
 end
 
 --- Ejecuta un comando. cb(err, data): err es { kind, message } o nil.
-function M.run(command, input, cb)
+--- opts.timeout: milisegundos de espera (por defecto 45 000; generar con un modelo de IA necesita bastante más).
+function M.run(command, input, cb, opts)
     if vim.fn.executable(M.node) ~= 1 then
         return cb({ kind = 'invalid', message = 'No se encontró Node.js (' .. M.node .. '). Instálalo o indica su ruta en la opción "node".' })
     end
     local payload = vim.json.encode(input or vim.empty_dict())
-    local ok, err = pcall(vim.system, { M.node, M.script(), command }, { stdin = payload, text = true, timeout = 45000 }, function(res)
+    local ok, err = pcall(vim.system, { M.node, M.script(), command }, { stdin = payload, text = true, timeout = (opts and opts.timeout) or 45000 }, function(res)
         vim.schedule(function()
             local linea
             for l in (res.stdout or ''):gmatch('[^\n]+') do
