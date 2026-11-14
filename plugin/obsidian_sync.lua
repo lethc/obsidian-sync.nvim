@@ -1,0 +1,23 @@
+-- Define el comando :ObsidianSync. Si nadie llamó a setup(), se activa con los valores por defecto.
+if vim.g.loaded_obsidian_sync then
+    return
+end
+vim.g.loaded_obsidian_sync = true
+
+vim.api.nvim_create_user_command('ObsidianSync', function(opts)
+    local m = require('obsidian_sync')
+    if not m._initialized() then
+        m.setup()
+    end
+    m.command(opts)
+end, {
+    nargs = '*',
+    desc = 'Controla la sincronización del cursor con Obsidian',
+    complete = function(_, line)
+        local parts = vim.split(vim.trim(line), '%s+')
+        if #parts >= 2 and parts[2] == 'autosave' then
+            return { 'on', 'off' }
+        end
+        return { 'on', 'off', 'toggle', 'now', 'status', 'autosave' }
+    end,
+})
