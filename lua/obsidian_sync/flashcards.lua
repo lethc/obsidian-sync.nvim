@@ -13,6 +13,11 @@
 --
 --   ¿Qué es la fotosíntesis?::Proceso por el que las plantas convierten luz en energía química.
 --   La fotosíntesis ocurre en los {{c1::cloroplastos}}.
+--   ![[mapa.png]] ¿Qué país está resaltado?::Perú
+--   ![[esqueleto.png]]::oclusión: Húmero=612,330,700,356; Fémur=400,650,520,680
+--
+-- Las dos últimas son tarjetas con imagen (pregunta sobre una imagen y oclusión de imagen). Antes de generar se
+-- elige el tipo de tarjeta; las de imagen solo se ofrecen si la nota tiene imágenes y el modelo las ve.
 
 local cli = require('obsidian_sync.ticktick.cli')
 local ui = require('obsidian_sync.ticktick.ui')
@@ -32,11 +37,22 @@ M.defaults = {
 
 M.config = vim.deepcopy(M.defaults)
 
+--- Abre una página en el navegador. Se puede sustituir (las pruebas lo hacen para no abrir nada).
+function M.open_preview(ruta)
+    local ok, err = vim.ui.open(ruta)
+    if not ok then
+        notify('no se pudo abrir la vista previa (' .. tostring(err) .. '). Ábrela a mano: ' .. ruta, vim.log.levels.WARN)
+    end
+end
+
 local ERROR = vim.log.levels.ERROR
 local WARN = vim.log.levels.WARN
+local INFO = vim.log.levels.INFO
 
 -- Un modelo grande puede tardar bastante más que una llamada a TickTick
 local ESPERA_GENERAR = 150000
+-- Enviar a Anki puede incluir una sincronización completa con imágenes
+local ESPERA_ANKI = 600000
 
 local function notify(mensaje, nivel)
     ui.notify(mensaje, nivel, 'Flashcards')
@@ -89,8 +105,19 @@ local function item_de(carta)
     local item
     if carta.type == 'basic' then
         item = { title = carta.front, detail = carta.back }
-    else
+    elseif carta.type == 'cloze' then
         item = { title = ver_cloze(carta.text), detail = 'Rellenar el hueco' }
+    elseif carta.type == 'image' then
+        item = { title = '[imagen: ' .. carta.image .. '] ' .. carta.front, detail = 'Respuesta: ' .. carta.back }
+    else
+        local nombres = {}
+        for i, b in ipairs(carta.boxes or {}) do
+            table.insert(nombres, i .. ' ' .. b.label)
+        end
+        item = {
+            title = string.format('[oclusión de imagen: %s] %d etiqueta%s', carta.image, #nombres, #nombres == 1 and '' or 's'),
+            detail = table.concat(nombres, ' · '),
+        }
     end
     if carta.duplicate then
         item.disabled = true
@@ -181,6 +208,9 @@ local function generar(buf, opts)
     if opts.topic and opts.topic ~= '' then
         extra.topic = opts.topic
     end
+    if opts.types and #opts.types > 0 then
+        extra.types = opts.types
+    end
     call(ctx, 'flashcards-generate', extra, function(err, data)
         if err then
             return fail(err)
@@ -189,18 +219,36 @@ local function generar(buf, opts)
             notify('la nota es muy larga; solo se usó el principio.', WARN)
         end
         avisar_imagenes(data.images)
+        if data.dropped and #data.dropped > 0 then
+            notify('no se crearon tarjetas con imagen: no se pudo enviar ninguna imagen al modelo.', WARN)
+        end
         local tarjetas = data.cards or {}
         if #tarjetas == 0 then
+            local existentes = data.existing or 0
+            local ya = existentes > 0 and (' La nota ya tiene ' .. existentes .. (existentes == 1 and ' tarjeta' or ' tarjetas') .. ': puede que ya cubran todo.') or ''
             if opts.topic and opts.topic ~= '' then
-                return notify('el modelo no encontró nada sobre «' .. opts.topic .. '» en esta nota.', WARN)
+                return notify('el modelo no encontró nada' .. (existentes > 0 and ' nuevo' or '') .. ' sobre «' .. opts.topic .. '» en esta nota.' .. ya, WARN)
             end
-            return notify('el modelo no propuso ninguna tarjeta para esta nota.', WARN)
+            return notify('el modelo no propuso ' .. (existentes > 0 and 'ninguna tarjeta nueva' or 'ninguna tarjeta') .. ' para esta nota.' .. ya, WARN)
         end
         local nuevas = vim.tbl_filter(function(c)
             return not c.duplicate
         end, tarjetas)
         if #nuevas == 0 then
             return notify('todas las tarjetas propuestas ya están en la nota.')
+        end
+        -- Neovim no muestra imágenes: las tarjetas con imagen se ven en una página del navegador, con los rectángulos encima
+        local con_imagen = vim.tbl_filter(function(c)
+            return c.type == 'image' or c.type == 'occlusion'
+        end, tarjetas)
+        if #con_imagen > 0 then
+            cli.run('flashcards-preview', { file = ctx.file, text = ctx.text, cards = con_imagen }, function(e3, vista)
+                if e3 then
+                    return notify('no se pudo preparar la vista previa de las imágenes: ' .. ((e3 and e3.message) or ''), WARN)
+                end
+                M.open_preview(vista.path)
+                notify('vista previa de las tarjetas con imagen abierta en el navegador: los rectángulos rojos son lo que taparía cada oclusión.')
+            end)
         end
         local titulo = 'Flashcards propuestas · ' .. (data.model or '') .. ' · ' .. describir(data.kind, data.languages, data.images and data.images.found)
         ui.review(vim.tbl_map(item_de, tarjetas), { title = titulo }, function(indices)
@@ -218,14 +266,60 @@ local function generar(buf, opts)
     end, { timeout = ESPERA_GENERAR })
 end
 
---- Genera las tarjetas de la nota. Salvo que se haya desactivado en los ajustes, pregunta antes cuántas quieres
---- y, si lo deseas, sobre qué tema de la nota. `opts` ({ max, topic }) permite saltarse las preguntas.
+--- Deja elegir el tipo de tarjeta: cada opción se marca o desmarca y «Continuar» termina. `tipos` es la lista de
+--- `flashcards-inspect` (id, label, hint, images, unavailable) y `elegidos` los ids marcados al empezar.
+--- Con `libre` se ignora si un tipo no se puede usar ahora (en los ajustes).
+local function elegir_tipos(tipos, elegidos, libre, cb)
+    local marcado = {}
+    for _, id in ipairs(elegidos) do
+        marcado[id] = true
+    end
+    local function mostrar()
+        local items, n = {}, 0
+        for _, t in ipairs(tipos) do
+            local no = (not libre) and t.unavailable or nil
+            if marcado[t.id] and not no then
+                n = n + 1
+            end
+            local marca = no and '[-]' or (marcado[t.id] and '[x]' or '[ ]')
+            local clase = t.images and 'con imagen' or 'solo texto'
+            table.insert(items, { id = t.id, tipo = t, label = string.format('%s %s · %s — %s', marca, t.label, clase, no and ('no disponible: ' .. no) or t.hint) })
+        end
+        table.insert(items, { id = '__ok', label = string.format('▶ Continuar (%d tipo%s elegido%s)', n, n == 1 and '' or 's', n == 1 and '' or 's') })
+        ui.select(items, { prompt = '¿Qué tipo de tarjetas? (elige uno para marcarlo o desmarcarlo)', format_item = etiqueta }, function(item)
+            if item.id == '__ok' then
+                if n == 0 then
+                    notify('elige al menos un tipo de tarjeta.', WARN)
+                    return mostrar()
+                end
+                local lista = {}
+                for _, t in ipairs(tipos) do
+                    if marcado[t.id] and (libre or not t.unavailable) then
+                        table.insert(lista, t.id)
+                    end
+                end
+                return cb(lista)
+            end
+            if (not libre) and item.tipo.unavailable then
+                notify(item.tipo.label .. ': no disponible, ' .. item.tipo.unavailable .. '.', WARN)
+            else
+                marcado[item.id] = not marcado[item.id] or nil
+            end
+            mostrar()
+        end)
+    end
+    mostrar()
+end
+
+--- Genera las tarjetas de la nota. Salvo que se haya desactivado en los ajustes, pregunta antes el tipo de
+--- tarjeta, cuántas quieres y, si lo deseas, sobre qué tema de la nota. `opts` ({ types, max, topic }) permite
+--- saltarse las preguntas.
 function M.generate(buf, opts)
     local ctx, why = tt.note_context(buf)
     if not ctx then
         return notify(why, WARN)
     end
-    if opts and (opts.max or opts.topic) then
+    if opts and (opts.max or opts.topic or opts.types) then
         return generar(ctx.buf, opts)
     end
     cli.run('config-get', { file = ctx.file }, function(err, cfg)
@@ -240,15 +334,28 @@ function M.generate(buf, opts)
                 return fail(e2)
             end
             local por_defecto = cfg.maxCards or 10
-            local prompt = string.format('¿Cuántas tarjetas? (1-40) · %s · [%d]: ', describir(info.kind, info.languages, info.images), por_defecto)
-            ui.input({ prompt = prompt, default = tostring(por_defecto) }, function(v)
-                local texto = vim.trim(v)
-                local n = texto == '' and por_defecto or tonumber(texto)
-                if not n or n % 1 ~= 0 or n < 1 or n > 40 then
-                    return notify('escribe un número entero entre 1 y 40.', WARN)
+            local disponibles = vim.tbl_filter(function(id)
+                for _, t in ipairs(info.types) do
+                    if t.id == id then
+                        return not t.unavailable
+                    end
                 end
-                ui.input({ prompt = 'Tema o instrucciones (opcional, Enter = toda la nota): ' }, function(tema)
-                    generar(ctx.buf, { max = n, topic = vim.trim(tema) })
+                return false
+            end, info.selected or { 'basic', 'cloze' })
+            if #disponibles == 0 then
+                disponibles = { 'basic' }
+            end
+            elegir_tipos(info.types, disponibles, false, function(tipos)
+                local prompt = string.format('¿Cuántas tarjetas? (1-40) · %s · [%d]: ', describir(info.kind, info.languages, info.images), por_defecto)
+                ui.input({ prompt = prompt, default = tostring(por_defecto) }, function(v)
+                    local texto = vim.trim(v)
+                    local n = texto == '' and por_defecto or tonumber(texto)
+                    if not n or n % 1 ~= 0 or n < 1 or n > 40 then
+                        return notify('escribe un número entero entre 1 y 40.', WARN)
+                    end
+                    ui.input({ prompt = 'Tema o instrucciones (opcional, Enter = toda la nota): ' }, function(tema)
+                        generar(ctx.buf, { types = tipos, max = n, topic = vim.trim(tema) })
+                    end)
                 end)
             end)
         end)
@@ -332,12 +439,6 @@ function M.random(buf)
     end)
 end
 
-local TIPOS = {
-    { id = 'ambos', label = 'Preguntas y cloze', value = { 'basic', 'cloze' } },
-    { id = 'basic', label = 'Solo preguntas («Pregunta::Respuesta»)', value = { 'basic' } },
-    { id = 'cloze', label = 'Solo cloze (frases con huecos)', value = { 'cloze' } },
-}
-
 function M.settings(buf)
     con_nota(buf, function(ctx)
         local function guardar(campos, mensaje)
@@ -356,7 +457,7 @@ function M.settings(buf)
             local items = {
                 { id = 'ask', label = 'Preguntar cantidad y tema antes de generar: ' .. (pregunta and 'sí' or 'no') .. ' (cambiar)' },
                 { id = 'max', label = 'Cantidad de tarjetas por defecto (ahora ' .. (cfg.maxCards or 10) .. ')…' },
-                { id = 'types', label = 'Tipos de tarjeta…' },
+                { id = 'types', label = 'Tipos de tarjeta preseleccionados…' },
             }
             ui.select(items, { prompt = 'Flashcards — ajustes', format_item = etiqueta }, function(item)
                 if item.id == 'ask' then
@@ -370,8 +471,14 @@ function M.settings(buf)
                         guardar({ maxCards = n }, 'cantidad por defecto: ' .. n .. ' tarjetas.')
                     end)
                 else
-                    ui.select(TIPOS, { prompt = 'Tipos de tarjeta', format_item = etiqueta }, function(t)
-                        guardar({ cardTypes = t.value }, 'tipos de tarjeta: ' .. t.label:lower() .. '.')
+                    -- los tipos marcados son los que aparecen preseleccionados al generar
+                    cli.run('flashcards-inspect', { file = ctx.file, text = ctx.text }, function(e2, info)
+                        if e2 then
+                            return fail(e2)
+                        end
+                        elegir_tipos(info.types, info.selected or {}, true, function(tipos)
+                            guardar({ cardTypes = tipos }, 'tipos de tarjeta por defecto: ' .. table.concat(tipos, ', ') .. '.')
+                        end)
                     end)
                 end
             end)
@@ -425,7 +532,7 @@ end
 
 function M.key_export(buf)
     con_nota(buf, function(ctx)
-        local pass = ui.secret('Contraseña del paquete (mínimo 12 caracteres): ')
+        local pass = ui.secret('Contraseña del paquete (mínimo 4 caracteres): ')
         if not pass then
             return
         end
@@ -491,6 +598,76 @@ function M.key(buf)
     end)
 end
 
+-- ---------------------------------------------------------------- Anki
+
+--- Texto corto con lo que hizo el puente con Anki.
+local function resumen_anki(d)
+    local partes = {}
+    if d.added > 0 then
+        partes[#partes + 1] = d.added .. (d.added == 1 and ' nueva' or ' nuevas')
+    end
+    if d.updated > 0 then
+        partes[#partes + 1] = d.updated .. (d.updated == 1 and ' actualizada' or ' actualizadas')
+    end
+    if d.unchanged > 0 then
+        partes[#partes + 1] = d.unchanged .. ' sin cambios'
+    end
+    if #partes == 0 then
+        partes[1] = 'no hay tarjetas en la bóveda'
+    end
+    return table.concat(partes, ', ') .. (d.synced and ' · sincronizado con AnkiWeb' or ' · sin sincronizar con AnkiWeb')
+end
+
+local enviar_a_anki
+
+--- Hace falta sustituir la colección de un lado por la del otro: se pregunta, nunca se hace sola.
+local function preguntar_completa(ctx, direccion)
+    local items = {}
+    if direccion == 'upload' or direccion == 'choose' then
+        items[#items + 1] = { id = 'upload', label = 'Subir mi colección local a AnkiWeb (reemplaza lo que hay en AnkiWeb)' }
+    end
+    if direccion == 'download' or direccion == 'choose' then
+        items[#items + 1] = { id = 'download', label = 'Bajar la colección de AnkiWeb (reemplaza la local)' }
+    end
+    items[#items + 1] = { id = 'no', label = 'Ahora no' }
+    ui.select(items, { prompt = 'AnkiWeb pide una sincronización completa', format_item = etiqueta }, function(item)
+        if item and item.id ~= 'no' then
+            enviar_a_anki(ctx, item.id)
+        end
+    end)
+end
+
+enviar_a_anki = function(ctx, completa)
+    notify('Enviando las flashcards de la bóveda a Anki…', INFO)
+    cli.run('anki-sync', { file = ctx.file, fullSync = completa }, function(err, d)
+        if err then
+            return fail(err)
+        end
+        local nivel = INFO
+        local texto = resumen_anki(d)
+        if d.needsFullSync then
+            notify('Las tarjetas están en la colección local, pero AnkiWeb pide una sincronización completa.', WARN)
+            return preguntar_completa(ctx, d.needsFullSync)
+        end
+        if #(d.failed or {}) > 0 then
+            nivel = WARN
+            texto = texto .. '\nCon problemas: ' .. #d.failed .. ' (' .. (d.failed[1].message or '') .. ')'
+        end
+        if #(d.missingImages or {}) > 0 then
+            nivel = WARN
+            texto = texto .. '\nImágenes que no se encontraron: ' .. table.concat(d.missingImages, ', ')
+        end
+        notify(texto, nivel)
+    end, { timeout = ESPERA_ANKI })
+end
+
+--- Envía a Anki las tarjetas de TODA la bóveda de la nota abierta (las crea, actualiza las que cambiaron y sincroniza).
+function M.anki(buf)
+    con_nota(buf, function(ctx)
+        enviar_a_anki(ctx, nil)
+    end)
+end
+
 -- ---------------------------------------------------------------- menú y comandos
 
 function M.menu(buf)
@@ -503,6 +680,7 @@ function M.menu(buf)
                 { id = 'generate', label = 'Generar flashcards de esta nota' },
                 { id = 'model', label = 'Elegir el modelo de IA' .. (cfg.aiModel and (' (actual: ' .. cfg.aiModel .. ')') or ' (sin elegir)') },
                 { id = 'random', label = 'Elegir un modelo gratuito al azar' },
+                { id = 'anki', label = 'Enviar las flashcards de la bóveda a Anki' },
                 { id = 'settings', label = 'Ajustes: preguntar al generar, cantidad y tipos…' },
                 { id = 'key', label = 'Clave de OpenRouter…' },
             }
@@ -513,7 +691,7 @@ function M.menu(buf)
     end)
 end
 
-local SUBCOMANDOS = { 'generate', 'model', 'random', 'settings', 'key', 'status' }
+local SUBCOMANDOS = { 'generate', 'model', 'random', 'anki', 'settings', 'key', 'status' }
 
 function M.command(opts)
     local sub = (opts.fargs[1] or ''):lower()

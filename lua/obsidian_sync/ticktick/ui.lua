@@ -15,11 +15,86 @@ function M.input(opts, cb)
     end)
 end
 
---- Pide un secreto sin mostrarlo ni guardarlo en el historial. Devuelve nil si se cancela.
+--- Cómo se dibuja lo escrito: puntos, o el texto si se pidió verlo. Solo se enseña el final si no cabe.
+function M.secret_text(valor, ver, ancho)
+    local texto = ver and valor or string.rep('•', vim.fn.strchars(valor))
+    local cabe = math.max(1, (ancho or 60) - 4)
+    local n = vim.fn.strchars(texto)
+    if n > cabe then
+        texto = '…' .. vim.fn.strcharpart(texto, n - cabe + 1)
+    end
+    return texto
+end
+
+--- Pide un secreto en una ventana de una línea. Se lee tecla a tecla, así no va al historial ni a la pantalla.
+--- <C-e> muestra u oculta lo escrito (el «ojito»), <C-u> lo borra, <CR> acepta y <Esc> cancela.
+--- Devuelve nil si se cancela o queda vacío.
 function M.secret(prompt)
-    local ok, valor = pcall(vim.fn.inputsecret, prompt)
-    vim.cmd('redraw')
-    if not ok or valor == nil or valor == '' then
+    local buf = vim.api.nvim_create_buf(false, true)
+    local ancho = math.max(44, math.min(90, vim.o.columns - 6))
+    local ok_win, win = pcall(vim.api.nvim_open_win, buf, false, {
+        relative = 'editor',
+        width = ancho,
+        height = 2,
+        row = math.max(0, math.floor(vim.o.lines / 2) - 2),
+        col = math.max(0, math.floor((vim.o.columns - ancho) / 2)),
+        style = 'minimal',
+        border = 'rounded',
+        title = ' ' .. prompt:gsub('%s*:%s*$', '') .. ' ',
+        title_pos = 'left',
+    })
+    local valor, ver = '', false
+    local function pintar()
+        if not ok_win then
+            return
+        end
+        vim.bo[buf].modifiable = true
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+            ' ' .. M.secret_text(valor, ver, ancho) .. '▏',
+            ' Ctrl-E: ' .. (ver and 'ocultar 👁' or 'ver 👁') .. ' · Enter: aceptar · Esc: cancelar',
+        })
+        vim.bo[buf].modifiable = false
+        vim.cmd('redraw')
+    end
+    local function cerrar()
+        if ok_win and vim.api.nvim_win_is_valid(win) then
+            vim.api.nvim_win_close(win, true)
+        end
+        if vim.api.nvim_buf_is_valid(buf) then
+            vim.api.nvim_buf_delete(buf, { force = true })
+        end
+        vim.cmd('redraw')
+    end
+    if not ok_win then
+        -- sin ventanas flotantes (muy raro): el método de siempre, sin ojito
+        local ok, v = pcall(vim.fn.inputsecret, prompt)
+        vim.cmd('redraw')
+        return (ok and v ~= nil and v ~= '') and v or nil
+    end
+    local BS = vim.keycode('<BS>')
+    pintar()
+    while true do
+        local ok, c = pcall(vim.fn.getcharstr)
+        if not ok or c == '\27' or c == '\3' then
+            valor = ''
+            break
+        elseif c == '\r' or c == '\n' then
+            break
+        elseif c == '\5' then
+            ver = not ver
+        elseif c == '\21' then
+            valor = ''
+        elseif c == BS or c == '\8' or c == '\127' then
+            valor = vim.fn.strcharpart(valor, 0, math.max(0, vim.fn.strchars(valor) - 1))
+        elseif c:byte(1) == 128 or (#c == 1 and c:byte(1) < 32) then
+            -- teclas especiales y de control: no son parte del secreto
+        else
+            valor = valor .. c
+        end
+        pintar()
+    end
+    cerrar()
+    if valor == '' then
         return nil
     end
     return valor

@@ -382,7 +382,7 @@ end
 
 function M.token_export(buf)
     con_archivo(buf, function(ctx)
-        local clave = ui.secret('Contraseña del paquete (mínimo 12 caracteres): ')
+        local clave = ui.secret('Contraseña del paquete (mínimo 4 caracteres): ')
         if not clave then
             return
         end

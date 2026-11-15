@@ -30,6 +30,8 @@ M.defaults = {
     ticktick = {},
     -- Flashcards con IA (OpenRouter): atajo y opciones en obsidian_sync.flashcards. false para desactivarlas.
     flashcards = {},
+    -- Al abrir una nota, avisa si otro dispositivo dejó en la bóveda un token o clave cifrados nuevos. false para desactivarlo.
+    bundles = {},
 }
 
 M.config = vim.deepcopy(M.defaults)
@@ -237,6 +239,10 @@ function M.setup(opts)
     end
     if M.config.flashcards ~= false then
         require('obsidian_sync.flashcards').setup(M.config.flashcards)
+    end
+    -- Aviso de paquetes cifrados nuevos (token o clave de otro dispositivo). { enabled = false } o false para desactivarlo.
+    if M.config.bundles ~= false then
+        require('obsidian_sync.bundles').setup(M.config.bundles)
     end
     if M.config.enabled then
         M.enable()
