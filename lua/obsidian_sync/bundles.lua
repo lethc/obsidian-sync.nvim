@@ -1,4 +1,4 @@
--- Avisa de que otro dispositivo dejó en la bóveda un paquete cifrado nuevo (token de TickTick o clave de OpenRouter)
+-- Avisa de que otro dispositivo dejó en la bóveda un paquete cifrado nuevo (token de TickTick o clave de un proveedor de IA)
 -- y ofrece importarlo. El CLI decide si hay algo que ofrecer (`bundle-check`): un paquete que este equipo ya importó,
 -- exportó o decidió ignorar no se vuelve a ofrecer. Al importar se pide la contraseña (con ojito) y se hace lo de siempre.
 
@@ -16,7 +16,7 @@ local function importar(oferta, buf)
     if oferta.kind == 'ticktick' then
         require('obsidian_sync.ticktick').token_import(buf)
     else
-        require('obsidian_sync.flashcards').key_import(buf)
+        require('obsidian_sync.flashcards').key_import(buf, oferta.provider or oferta.kind)
     end
 end
 

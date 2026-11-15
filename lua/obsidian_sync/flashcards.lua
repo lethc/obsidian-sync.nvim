@@ -1,11 +1,12 @@
--- Flashcards con IA desde Neovim: genera tarjetas de la nota abierta con un modelo de OpenRouter, te deja
+-- Flashcards con IA desde Neovim: genera tarjetas de la nota abierta con un modelo del proveedor que elijas
+-- (OpenRouter, OpenAI, Claude, DeepSeek, Kimi, Ollama, LM Studio u otro compatible), te deja
 -- elegir cuáles guardar y las escribe en la sección "## Flashcards" de la propia nota. Se invoca con un atajo
 -- (por defecto <leader>nf) o con :Flashcards.
 --
 -- Esta capa solo conversa con el usuario y aplica al buffer la edición mínima que devuelve el CLI. La lógica
 -- real vive en el núcleo compartido con Obsidian, así que las dos puntas generan, deduplican y escriben las
 -- tarjetas igual. Los ajustes (modelo, máximo y tipos de tarjeta) se guardan en la bóveda y se comparten con
--- Obsidian; la clave de OpenRouter se guarda en el llavero del sistema.
+-- Obsidian; la clave de cada proveedor se guarda en el llavero del sistema (y la dirección de su API, en este equipo).
 --
 -- Formato en la nota (importable a Anki sin cambios):
 --
@@ -78,8 +79,8 @@ local function call(ctx, command, extra, cb, opts, hechos)
     cli.run(command, input, function(err, data)
         if err and err.kind == 'auth' and not hechos.clave and (err.message or ''):find('No hay clave', 1, true) then
             hechos.clave = true
-            notify('Todavía no hay una clave de OpenRouter.', WARN)
-            return key_set(function()
+            notify('Todavía no hay una clave para el proveedor de IA elegido.', WARN)
+            return key_set(ctx, function()
                 call(ctx, command, extra, cb, opts, hechos)
             end)
         end
@@ -364,7 +365,7 @@ end
 
 -- ---------------------------------------------------------------- modelo y ajustes
 
---- Elige al azar un modelo gratuito (con imágenes, si hay) y lo deja como modelo de la bóveda.
+--- Elige al azar un modelo gratuito (con imágenes, si hay) y lo deja como modelo de la bóveda. Solo en OpenRouter.
 local function model_random(ctx, cb)
     cli.run('ai-model-random', { file = ctx.file }, function(err, m)
         if err then
@@ -377,13 +378,42 @@ local function model_random(ctx, cb)
     end)
 end
 
+--- Pide el nombre de un modelo a mano (servidores propios, modelos que no salen en la lista).
+local function model_write(ctx, cb)
+    ui.input({ prompt = 'Nombre del modelo (por ejemplo llama3.2:3b): ' }, function(v)
+        local id = vim.trim(v or '')
+        if id == '' then
+            return
+        end
+        cli.run('config-set', { file = ctx.file, aiModel = id }, function(e)
+            if e then
+                return fail(e)
+            end
+            notify('modelo «' .. id .. '».')
+            if cb then
+                cb()
+            end
+        end)
+    end)
+end
+
 function model_choose(ctx, cb)
     cli.run('ai-models', { file = ctx.file }, function(err, data)
         if err then
-            return fail(err)
-        end
-        if #data.models == 0 then
-            return notify('OpenRouter no devolvió ningún modelo.', WARN)
+            -- un servidor propio apagado (o sin lista de modelos) no impide escribir el nombre a mano
+            return cli.run('ai-providers', { file = ctx.file }, function(_, d)
+                local actual
+                for _, p in ipairs((d and d.providers) or {}) do
+                    if p.id == d.current then
+                        actual = p
+                    end
+                end
+                if actual and (actual['local'] or actual.id == 'custom') and (err.kind == 'network' or err.kind == 'invalid' or err.kind == 'bad_response') then
+                    notify('no se pudo leer la lista de modelos (' .. (err.message or '') .. '). Escribe el nombre a mano.', WARN)
+                    return model_write(ctx, cb)
+                end
+                fail(err)
+            end)
         end
         local actual = data.current
         local modelos = vim.deepcopy(data.models)
@@ -393,18 +423,23 @@ function model_choose(ctx, cb)
             end
             return a.name:lower() < b.name:lower()
         end)
-        table.insert(modelos, 1, { random = true, name = '🎲 Elegir al azar un modelo gratuito (con imágenes)' })
+        table.insert(modelos, 1, { write = true, name = '✎ Escribir el nombre del modelo…' })
+        if data.provider == 'openrouter' then
+            table.insert(modelos, 1, { random = true, name = '🎲 Elegir al azar un modelo gratuito (con imágenes)' })
+        end
         ui.select(modelos, {
-            prompt = 'Modelo de OpenRouter',
+            prompt = 'Modelo de ' .. (data.providerLabel or 'IA'),
             format_item = function(m)
-                if m.random then
+                if m.random or m.write then
                     return m.name
                 end
-                return (m.id == actual and '★ ' or '  ') .. m.name .. ' · ' .. m.id .. (m.free and ' · gratis' or '') .. (m.images and ' · imágenes' or '')
+                return (m.id == actual and '★ ' or '  ') .. m.name .. (m.name == m.id and '' or (' · ' .. m.id)) .. (m.free and ' · gratis' or '') .. (m.images and ' · imágenes' or '')
             end,
         }, function(m)
             if m.random then
                 return model_random(ctx, cb)
+            elseif m.write then
+                return model_write(ctx, cb)
             end
             cli.run('config-set', { file = ctx.file, aiModel = m.id }, function(e)
                 if e then
@@ -455,12 +490,21 @@ function M.settings(buf)
             end
             local pregunta = cfg.askOptions ~= false
             local items = {
+                { id = 'provider', label = 'Proveedor de IA (actual: ' .. (cfg.aiProvider or 'openrouter') .. ')…' },
+                { id = 'model', label = 'Modelo de IA' .. (cfg.aiModel and (' (actual: ' .. cfg.aiModel .. ')') or ' (sin elegir)') .. '…' },
+            }
+            if (cfg.aiProvider or 'openrouter') == 'openrouter' then
+                table.insert(items, { id = 'random', label = 'Elegir un modelo gratuito al azar' })
+            end
+            vim.list_extend(items, {
                 { id = 'ask', label = 'Preguntar cantidad y tema antes de generar: ' .. (pregunta and 'sí' or 'no') .. ' (cambiar)' },
                 { id = 'max', label = 'Cantidad de tarjetas por defecto (ahora ' .. (cfg.maxCards or 10) .. ')…' },
                 { id = 'types', label = 'Tipos de tarjeta preseleccionados…' },
-            }
+            })
             ui.select(items, { prompt = 'Flashcards — ajustes', format_item = etiqueta }, function(item)
-                if item.id == 'ask' then
+                if item.id == 'provider' or item.id == 'model' or item.id == 'random' then
+                    M[item.id](ctx.buf)
+                elseif item.id == 'ask' then
                     guardar({ askOptions = not pregunta }, pregunta and 'ya no se pregunta: se usa la cantidad por defecto y toda la nota.' or 'se preguntará la cantidad y el tema al generar.')
                 elseif item.id == 'max' then
                     ui.input({ prompt = 'Cantidad por defecto (1-40): ' }, function(v)
@@ -486,13 +530,13 @@ function M.settings(buf)
     end)
 end
 
--- ---------------------------------------------------------------- clave de OpenRouter
+-- ---------------------------------------------------------------- proveedor, dirección y clave
 
 local function terminar_guardado(err, data, cb)
     if err then
         return fail(err)
     end
-    notify('clave guardada en ' .. (data.stored == 'keyring' and 'el llavero del sistema.' or 'un archivo con permisos 0600.'))
+    notify('clave' .. (data.label and (' de ' .. data.label) or '') .. ' guardada en ' .. (data.stored == 'keyring' and 'el llavero del sistema.' or 'un archivo con permisos 0600.'))
     if cb then
         cb(true)
     end
@@ -517,17 +561,38 @@ local function guardar_clave(comando, input, cb)
     end)
 end
 
-function key_set(cb)
-    local clave = ui.secret('Clave de API de OpenRouter (openrouter.ai/keys): ')
-    if not clave then
-        return
-    end
-    guardar_clave('ai-token-set', { token = clave }, cb)
-    clave = nil
+--- El proveedor activo (y la lista, con sus claves y direcciones en este equipo).
+local function proveedores(ctx, cb)
+    cli.run('ai-providers', { file = ctx.file }, function(err, d)
+        if err then
+            return fail(err)
+        end
+        local actual
+        for _, p in ipairs(d.providers) do
+            if p.id == d.current then
+                actual = p
+            end
+        end
+        cb(d, actual)
+    end)
 end
 
-function M.key_set()
-    key_set(nil)
+function key_set(ctx, cb)
+    proveedores(ctx, function(_, p)
+        local ayuda = p.keyUrl and (' (' .. p.keyUrl .. ')') or ''
+        local clave = ui.secret('Clave de API de ' .. p.label .. ayuda .. (p.key == 'optional' and ' [opcional]' or '') .. ': ')
+        if not clave or clave == '' then
+            return
+        end
+        guardar_clave('ai-token-set', { file = ctx.file, token = clave }, cb)
+        clave = nil
+    end)
+end
+
+function M.key_set(buf)
+    con_nota(buf, function(ctx)
+        key_set(ctx, nil)
+    end)
 end
 
 function M.key_export(buf)
@@ -543,45 +608,50 @@ function M.key_export(buf)
             if err then
                 return fail(err)
             end
-            notify('paquete cifrado guardado en ' .. data.path .. '. Se sincroniza con la bóveda; la contraseña no.')
+            notify('paquete cifrado de la clave de ' .. data.label .. ' guardado en ' .. data.path .. '. Se sincroniza con la bóveda; la contraseña no.')
         end)
     end)
 end
 
-function M.key_import(buf)
+--- `provider` (opcional): de qué proveedor es la clave. Sin él, el activo (lo usa el aviso de paquetes nuevos).
+function M.key_import(buf, provider)
     con_nota(buf, function(ctx)
         local pass = ui.secret('Contraseña del paquete: ')
         if not pass then
             return
         end
-        guardar_clave('ai-token-import', { file = ctx.file, passphrase = pass }, nil)
+        guardar_clave('ai-token-import', { file = ctx.file, passphrase = pass, provider = provider }, nil)
     end)
 end
 
-function M.key_status()
-    cli.run('ai-token-status', {}, function(err, d)
-        if err then
-            return fail(err)
-        end
-        local donde = { env = 'la variable OPENROUTER_API_KEY', keyring = 'el llavero del sistema', file = 'un archivo sin cifrar (0600)' }
-        if d.configured then
-            notify('clave configurada en ' .. (donde[d.source] or d.source) .. '.')
-        else
-            notify('no hay clave configurada.' .. (d.keyringAvailable and '' or ' Tampoco hay llavero del sistema disponible (secret-tool).'), WARN)
-        end
+function M.key_status(buf)
+    con_nota(buf, function(ctx)
+        cli.run('ai-token-status', { file = ctx.file }, function(err, d)
+            if err then
+                return fail(err)
+            end
+            local donde = { env = 'la variable ' .. (d.keyEnv or ''), keyring = 'el llavero del sistema', file = 'un archivo sin cifrar (0600)' }
+            if d.configured then
+                notify('clave de ' .. d.label .. ' configurada en ' .. (donde[d.source] or d.source) .. '.')
+            else
+                notify('no hay clave de ' .. d.label .. ' configurada.' .. (d.keyringAvailable and '' or ' Tampoco hay llavero del sistema disponible (secret-tool).'), WARN)
+            end
+        end)
     end)
 end
 
-function M.key_clear()
-    ui.select({ { ok = true, label = 'Sí, borrar la clave de este equipo' }, { ok = false, label = 'Cancelar' } }, { prompt = 'Borrar la clave de OpenRouter', format_item = etiqueta }, function(r)
-        if r.ok then
-            cli.run('ai-token-clear', {}, function(err, d)
-                if err then
-                    return fail(err)
-                end
-                notify(d.remaining and ('la clave sigue disponible en ' .. d.remaining .. '.') or 'clave borrada de este equipo.')
-            end)
-        end
+function M.key_clear(buf)
+    con_nota(buf, function(ctx)
+        ui.select({ { ok = true, label = 'Sí, borrar la clave de este equipo' }, { ok = false, label = 'Cancelar' } }, { prompt = 'Borrar la clave del proveedor de IA', format_item = etiqueta }, function(r)
+            if r.ok then
+                cli.run('ai-token-clear', { file = ctx.file }, function(err, d)
+                    if err then
+                        return fail(err)
+                    end
+                    notify(d.remaining and ('la clave de ' .. d.label .. ' sigue disponible en ' .. d.remaining .. '.') or ('clave de ' .. d.label .. ' borrada de este equipo.'))
+                end)
+            end
+        end)
     end)
 end
 
@@ -593,8 +663,72 @@ function M.key(buf)
         { id = 'key_status', label = 'Ver dónde está guardada' },
         { id = 'key_clear', label = 'Borrar la clave de este equipo' },
     }
-    ui.select(items, { prompt = 'Clave de OpenRouter', format_item = etiqueta }, function(item)
+    ui.select(items, { prompt = 'Clave del proveedor de IA', format_item = etiqueta }, function(item)
         M[item.id](buf)
+    end)
+end
+
+--- Cambia la dirección de la API del proveedor activo en ESTE equipo (por ejemplo, dónde escucha tu Ollama).
+local function endpoint_set(ctx, cb)
+    proveedores(ctx, function(_, p)
+        ui.input({ prompt = 'Dirección de la API de ' .. p.label .. ' (vacío = ' .. (p.defaultBase or 'sin dirección') .. '): ', default = p.savedBase or '' }, function(v)
+            if v == nil then
+                return
+            end
+            cli.run('ai-endpoint-set', { file = ctx.file, provider = p.id, base = vim.trim(v) }, function(err, r)
+                if err then
+                    return fail(err)
+                end
+                notify(r.base and ('dirección de ' .. p.label .. ' guardada en este equipo: ' .. r.base) or (p.label .. ' vuelve a su dirección de siempre.'))
+                if cb then
+                    cb()
+                end
+            end)
+        end)
+    end)
+end
+
+function M.endpoint(buf)
+    con_nota(buf, function(ctx)
+        endpoint_set(ctx, nil)
+    end)
+end
+
+--- Elige el proveedor de IA (se guarda en la bóveda: lo comparten Neovim y Obsidian). Cada proveedor recuerda su modelo.
+function M.provider(buf)
+    con_nota(buf, function(ctx)
+        proveedores(ctx, function(d)
+            -- el activo primero y el resto en su orden de siempre (table.sort no es estable)
+            local lista = {}
+            for _, p in ipairs(d.providers) do
+                if p.id == d.current then
+                    table.insert(lista, p)
+                end
+            end
+            for _, p in ipairs(d.providers) do
+                if p.id ~= d.current then
+                    table.insert(lista, p)
+                end
+            end
+            ui.select(lista, {
+                prompt = 'Proveedor de IA para las flashcards',
+                format_item = function(p)
+                    local clave = p.hasKey and ' · clave guardada' or (p.key == 'required' and ' · necesita clave' or '')
+                    return (p.id == d.current and '★ ' or '  ') .. p.label .. ' · ' .. p.hint .. clave
+                end,
+            }, function(p)
+                cli.run('config-set', { file = ctx.file, aiProvider = p.id }, function(err)
+                    if err then
+                        return fail(err)
+                    end
+                    notify('proveedor ' .. p.label .. '.')
+                    if not p.base then
+                        notify(p.label .. ' necesita la dirección de su API.', WARN)
+                        endpoint_set(ctx, nil)
+                    end
+                end)
+            end)
+        end)
     end)
 end
 
@@ -678,11 +812,10 @@ function M.menu(buf)
             end
             local items = {
                 { id = 'generate', label = 'Generar flashcards de esta nota' },
-                { id = 'model', label = 'Elegir el modelo de IA' .. (cfg.aiModel and (' (actual: ' .. cfg.aiModel .. ')') or ' (sin elegir)') },
-                { id = 'random', label = 'Elegir un modelo gratuito al azar' },
                 { id = 'anki', label = 'Enviar las flashcards de la bóveda a Anki' },
-                { id = 'settings', label = 'Ajustes: preguntar al generar, cantidad y tipos…' },
-                { id = 'key', label = 'Clave de OpenRouter…' },
+                { id = 'settings', label = 'Ajustes: proveedor y modelo de IA, cantidad y tipos…' },
+                { id = 'key', label = 'Clave del proveedor de IA…' },
+                { id = 'endpoint', label = 'Dirección de la API (servidores locales)…' },
             }
             ui.select(items, { prompt = 'Flashcards con IA', format_item = etiqueta }, function(item)
                 M[item.id](ctx.buf)
@@ -691,7 +824,7 @@ function M.menu(buf)
     end)
 end
 
-local SUBCOMANDOS = { 'generate', 'model', 'random', 'anki', 'settings', 'key', 'status' }
+local SUBCOMANDOS = { 'generate', 'provider', 'model', 'random', 'anki', 'settings', 'key', 'endpoint', 'status' }
 
 function M.command(opts)
     local sub = (opts.fargs[1] or ''):lower()

@@ -44,7 +44,7 @@ vim.api.nvim_create_user_command('Flashcards', function(opts)
     require('obsidian_sync.flashcards').command(opts)
 end, {
     nargs = '*',
-    desc = 'Genera flashcards de la nota abierta con IA (OpenRouter) y las guarda en la nota',
+    desc = 'Genera flashcards de la nota abierta con IA (OpenRouter, OpenAI, Claude, DeepSeek, Kimi, local...) y las guarda en la nota',
     complete = function()
         return require('obsidian_sync.flashcards').subcommands
     end,
