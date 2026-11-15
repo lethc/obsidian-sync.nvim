@@ -257,7 +257,13 @@ function M.bind(buf)
                     if e then
                         return fail(e)
                     end
-                    aplicar(ctx, r.edit, string.format('Nota vinculada con la tarea «%s».', r.task.title))
+                    local limpieza = ''
+                    if r.cleanup and r.cleanup.state == 'updated' then
+                        limpieza = ' Se dejó el texto de la tarea solo con la nota y su enlace.'
+                    elseif r.cleanup and r.cleanup.state == 'failed' then
+                        limpieza = string.format(' No se pudo limpiar el texto de la tarea (%s): puedes hacerlo luego con «Limpiar el texto de la tarea».', r.cleanup.message or 'error')
+                    end
+                    aplicar(ctx, r.edit, string.format('Nota vinculada con la tarea «%s».%s', r.task.title, limpieza))
                 end)
             end)
         end)
@@ -309,6 +315,18 @@ function M.pull(buf)
                 return ui.notify('La nota ya está al día con TickTick.')
             end
             aplicar(ctx, data.edit, 'Nota actualizada con los cambios de TickTick.')
+        end)
+    end)
+end
+
+--- Deja el texto de la tarea vinculada con solo la mención a la nota y su enlace de Obsidian (sin restos de Tintero).
+function M.clean(buf)
+    con_vinculo(buf, function(ctx)
+        call(ctx, 'clean', {}, function(err, data)
+            if err then
+                return fail(err)
+            end
+            ui.notify(data.changed and 'Texto de la tarea limpio (solo la nota y su enlace).' or 'El texto de la tarea ya estaba limpio.')
         end)
     end)
 end
@@ -461,6 +479,7 @@ function M.menu(buf)
                 { id = 'complete', label = 'Completar la tarea' },
                 { id = 'pull', label = 'Traer cambios de TickTick' },
                 { id = 'open', label = 'Abrir en TickTick' },
+                { id = 'clean', label = 'Limpiar el texto de la tarea (solo la nota y su enlace)' },
             }
         else
             prompt = 'TickTick — esta nota no tiene tarea'
@@ -476,7 +495,7 @@ function M.menu(buf)
     end)
 end
 
-local SUBCOMANDOS = { 'create', 'bind', 'complete', 'pull', 'open', 'token', 'status' }
+local SUBCOMANDOS = { 'create', 'bind', 'complete', 'pull', 'open', 'clean', 'token', 'status' }
 
 function M.command(opts)
     local sub = (opts.fargs[1] or ''):lower()
