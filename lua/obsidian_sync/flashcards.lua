@@ -131,21 +131,69 @@ function M.write(buf, tarjetas)
     end)
 end
 
-function M.generate(buf)
-    local ctx, why = tt.note_context(buf)
+--- Cómo se describe la nota en los diálogos: tipo detectado e imágenes.
+local function describir(kind, lenguajes, imagenes)
+    local tipo = kind == 'code' and 'nota de programación' or 'nota de texto'
+    if kind == 'code' and lenguajes and #lenguajes > 0 then
+        tipo = tipo .. ' (' .. table.concat(lenguajes, ', ') .. ')'
+    end
+    if (imagenes or 0) > 0 then
+        tipo = tipo .. (imagenes == 1 and ' · 1 imagen' or (' · ' .. imagenes .. ' imágenes'))
+    end
+    return tipo
+end
+
+--- Avisa de las imágenes que no se enviaron al modelo (no hace nada si no hubo ninguna que avisar).
+local function avisar_imagenes(im)
+    if not im or (im.found or 0) == 0 or #(im.skipped or {}) == 0 then
+        return
+    end
+    if im.sent == 0 and im.supported == false then
+        return notify(
+            string.format('la nota tiene %s, pero el modelo elegido no las admite. Elige otro con imágenes (o uno gratuito al azar) para que las use.', im.found == 1 and 'una imagen' or (im.found .. ' imágenes')),
+            WARN
+        )
+    end
+    local partes = {}
+    for i, s in ipairs(im.skipped) do
+        if i > 3 then
+            break
+        end
+        table.insert(partes, s.name .. ' (' .. s.reason .. ')')
+    end
+    notify(
+        string.format('%s. Sin enviar: %s%s.', im.sent == 0 and 'no se envió ninguna imagen' or string.format('se enviaron %d de %d imágenes', im.sent, im.found), table.concat(partes, '; '), #im.skipped > 3 and '…' or ''),
+        WARN
+    )
+end
+
+--- Pide las tarjetas con la cantidad y el tema ya decididos (opts.max / opts.topic pueden faltar).
+local function generar(buf, opts)
+    local ctx, why = tt.note_context(buf) -- el texto MÁS reciente: los diálogos pudieron tardar
     if not ctx then
         return notify(why, WARN)
     end
     notify('generando tarjetas…')
-    call(ctx, 'flashcards-generate', {}, function(err, data)
+    local extra = {}
+    if opts.max then
+        extra.max = opts.max
+    end
+    if opts.topic and opts.topic ~= '' then
+        extra.topic = opts.topic
+    end
+    call(ctx, 'flashcards-generate', extra, function(err, data)
         if err then
             return fail(err)
         end
         if data.truncated then
             notify('la nota es muy larga; solo se usó el principio.', WARN)
         end
+        avisar_imagenes(data.images)
         local tarjetas = data.cards or {}
         if #tarjetas == 0 then
+            if opts.topic and opts.topic ~= '' then
+                return notify('el modelo no encontró nada sobre «' .. opts.topic .. '» en esta nota.', WARN)
+            end
             return notify('el modelo no propuso ninguna tarjeta para esta nota.', WARN)
         end
         local nuevas = vim.tbl_filter(function(c)
@@ -154,7 +202,8 @@ function M.generate(buf)
         if #nuevas == 0 then
             return notify('todas las tarjetas propuestas ya están en la nota.')
         end
-        ui.review(vim.tbl_map(item_de, tarjetas), { title = 'Flashcards propuestas · ' .. (data.model or '') }, function(indices)
+        local titulo = 'Flashcards propuestas · ' .. (data.model or '') .. ' · ' .. describir(data.kind, data.languages, data.images and data.images.found)
+        ui.review(vim.tbl_map(item_de, tarjetas), { title = titulo }, function(indices)
             local elegidas = {}
             for _, i in ipairs(indices) do
                 local c = tarjetas[i]
@@ -169,7 +218,57 @@ function M.generate(buf)
     end, { timeout = ESPERA_GENERAR })
 end
 
+--- Genera las tarjetas de la nota. Salvo que se haya desactivado en los ajustes, pregunta antes cuántas quieres
+--- y, si lo deseas, sobre qué tema de la nota. `opts` ({ max, topic }) permite saltarse las preguntas.
+function M.generate(buf, opts)
+    local ctx, why = tt.note_context(buf)
+    if not ctx then
+        return notify(why, WARN)
+    end
+    if opts and (opts.max or opts.topic) then
+        return generar(ctx.buf, opts)
+    end
+    cli.run('config-get', { file = ctx.file }, function(err, cfg)
+        if err then
+            return fail(err)
+        end
+        if cfg.askOptions == false then
+            return generar(ctx.buf, {})
+        end
+        cli.run('flashcards-inspect', { file = ctx.file, text = ctx.text }, function(e2, info)
+            if e2 then
+                return fail(e2)
+            end
+            local por_defecto = cfg.maxCards or 10
+            local prompt = string.format('¿Cuántas tarjetas? (1-40) · %s · [%d]: ', describir(info.kind, info.languages, info.images), por_defecto)
+            ui.input({ prompt = prompt, default = tostring(por_defecto) }, function(v)
+                local texto = vim.trim(v)
+                local n = texto == '' and por_defecto or tonumber(texto)
+                if not n or n % 1 ~= 0 or n < 1 or n > 40 then
+                    return notify('escribe un número entero entre 1 y 40.', WARN)
+                end
+                ui.input({ prompt = 'Tema o instrucciones (opcional, Enter = toda la nota): ' }, function(tema)
+                    generar(ctx.buf, { max = n, topic = vim.trim(tema) })
+                end)
+            end)
+        end)
+    end)
+end
+
 -- ---------------------------------------------------------------- modelo y ajustes
+
+--- Elige al azar un modelo gratuito (con imágenes, si hay) y lo deja como modelo de la bóveda.
+local function model_random(ctx, cb)
+    cli.run('ai-model-random', { file = ctx.file }, function(err, m)
+        if err then
+            return fail(err)
+        end
+        notify('modelo gratuito elegido al azar: «' .. m.name .. '»' .. (m.images and ' (admite imágenes).' or ' (solo texto).'))
+        if cb then
+            cb()
+        end
+    end)
+end
 
 function model_choose(ctx, cb)
     cli.run('ai-models', { file = ctx.file }, function(err, data)
@@ -187,12 +286,19 @@ function model_choose(ctx, cb)
             end
             return a.name:lower() < b.name:lower()
         end)
+        table.insert(modelos, 1, { random = true, name = '🎲 Elegir al azar un modelo gratuito (con imágenes)' })
         ui.select(modelos, {
             prompt = 'Modelo de OpenRouter',
             format_item = function(m)
-                return (m.id == actual and '★ ' or '  ') .. m.name .. ' · ' .. m.id .. (m.free and ' · gratis' or '')
+                if m.random then
+                    return m.name
+                end
+                return (m.id == actual and '★ ' or '  ') .. m.name .. ' · ' .. m.id .. (m.free and ' · gratis' or '') .. (m.images and ' · imágenes' or '')
             end,
         }, function(m)
+            if m.random then
+                return model_random(ctx, cb)
+            end
             cli.run('config-set', { file = ctx.file, aiModel = m.id }, function(e)
                 if e then
                     return fail(e)
@@ -220,6 +326,12 @@ function M.model(buf)
     end)
 end
 
+function M.random(buf)
+    con_nota(buf, function(ctx)
+        model_random(ctx, nil)
+    end)
+end
+
 local TIPOS = {
     { id = 'ambos', label = 'Preguntas y cloze', value = { 'basic', 'cloze' } },
     { id = 'basic', label = 'Solo preguntas («Pregunta::Respuesta»)', value = { 'basic' } },
@@ -236,24 +348,33 @@ function M.settings(buf)
                 notify(mensaje)
             end)
         end
-        local items = {
-            { id = 'max', label = 'Número máximo de tarjetas por nota…' },
-            { id = 'types', label = 'Tipos de tarjeta…' },
-        }
-        ui.select(items, { prompt = 'Flashcards — ajustes', format_item = etiqueta }, function(item)
-            if item.id == 'max' then
-                ui.input({ prompt = 'Máximo de tarjetas (1-40): ' }, function(v)
-                    local n = tonumber(vim.trim(v))
-                    if not n or n % 1 ~= 0 or n < 1 or n > 40 then
-                        return notify('escribe un número entero entre 1 y 40.', WARN)
-                    end
-                    guardar({ maxCards = n }, 'máximo de ' .. n .. ' tarjetas por nota.')
-                end)
-            else
-                ui.select(TIPOS, { prompt = 'Tipos de tarjeta', format_item = etiqueta }, function(t)
-                    guardar({ cardTypes = t.value }, 'tipos de tarjeta: ' .. t.label:lower() .. '.')
-                end)
+        cli.run('config-get', { file = ctx.file }, function(err, cfg)
+            if err then
+                return fail(err)
             end
+            local pregunta = cfg.askOptions ~= false
+            local items = {
+                { id = 'ask', label = 'Preguntar cantidad y tema antes de generar: ' .. (pregunta and 'sí' or 'no') .. ' (cambiar)' },
+                { id = 'max', label = 'Cantidad de tarjetas por defecto (ahora ' .. (cfg.maxCards or 10) .. ')…' },
+                { id = 'types', label = 'Tipos de tarjeta…' },
+            }
+            ui.select(items, { prompt = 'Flashcards — ajustes', format_item = etiqueta }, function(item)
+                if item.id == 'ask' then
+                    guardar({ askOptions = not pregunta }, pregunta and 'ya no se pregunta: se usa la cantidad por defecto y toda la nota.' or 'se preguntará la cantidad y el tema al generar.')
+                elseif item.id == 'max' then
+                    ui.input({ prompt = 'Cantidad por defecto (1-40): ' }, function(v)
+                        local n = tonumber(vim.trim(v))
+                        if not n or n % 1 ~= 0 or n < 1 or n > 40 then
+                            return notify('escribe un número entero entre 1 y 40.', WARN)
+                        end
+                        guardar({ maxCards = n }, 'cantidad por defecto: ' .. n .. ' tarjetas.')
+                    end)
+                else
+                    ui.select(TIPOS, { prompt = 'Tipos de tarjeta', format_item = etiqueta }, function(t)
+                        guardar({ cardTypes = t.value }, 'tipos de tarjeta: ' .. t.label:lower() .. '.')
+                    end)
+                end
+            end)
         end)
     end)
 end
@@ -381,7 +502,8 @@ function M.menu(buf)
             local items = {
                 { id = 'generate', label = 'Generar flashcards de esta nota' },
                 { id = 'model', label = 'Elegir el modelo de IA' .. (cfg.aiModel and (' (actual: ' .. cfg.aiModel .. ')') or ' (sin elegir)') },
-                { id = 'settings', label = 'Ajustes: número de tarjetas y tipos…' },
+                { id = 'random', label = 'Elegir un modelo gratuito al azar' },
+                { id = 'settings', label = 'Ajustes: preguntar al generar, cantidad y tipos…' },
                 { id = 'key', label = 'Clave de OpenRouter…' },
             }
             ui.select(items, { prompt = 'Flashcards con IA', format_item = etiqueta }, function(item)
@@ -391,7 +513,7 @@ function M.menu(buf)
     end)
 end
 
-local SUBCOMANDOS = { 'generate', 'model', 'settings', 'key', 'status' }
+local SUBCOMANDOS = { 'generate', 'model', 'random', 'settings', 'key', 'status' }
 
 function M.command(opts)
     local sub = (opts.fargs[1] or ''):lower()
