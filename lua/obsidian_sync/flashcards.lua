@@ -129,35 +129,153 @@ end
 
 --- Escribe las tarjetas elegidas sobre el contenido MÁS RECIENTE del buffer: generar puede tardar y mientras
 --- tanto se pudo seguir escribiendo.
-function M.write(buf, tarjetas)
+--- Con `deck` la nota queda asociada a ese mazo de Anki (propiedad `anki-deck` del frontmatter).
+function M.write(buf, tarjetas, deck)
     local ctx, why = tt.note_context(buf)
     if not ctx then
         return notify(why, WARN)
     end
-    cli.run('flashcards-apply', { file = ctx.file, text = ctx.text, cards = tarjetas }, function(err, r)
+    local input = { file = ctx.file, text = ctx.text, cards = tarjetas }
+    if deck and deck ~= '' then
+        input.deck = deck
+    end
+    cli.run('flashcards-apply', input, function(err, r)
         if err then
             return fail(err)
         end
-        if r.edit == nil then
-            return notify('esas tarjetas ya estaban en la nota.')
+        -- las ediciones vienen de abajo hacia arriba y se calcularon sobre el mismo texto: se aplican en ese orden
+        local ediciones = r.edits
+        if ediciones == nil or ediciones == vim.NIL then
+            ediciones = (r.edit ~= nil and r.edit ~= vim.NIL) and { r.edit } or {}
         end
-        local ok, motivo = tt.apply_edit(ctx, r.edit, 'la IA')
-        if not ok then
-            return notify('no se pudo escribir en la nota: ' .. motivo .. '. Vuelve a intentarlo.', WARN)
+        local destino = (r.deck and r.deck ~= vim.NIL) and string.format(' Irán al mazo «%s» de Anki.', r.deck) or ''
+        if #ediciones == 0 then
+            return notify('esas tarjetas ya estaban en la nota.' .. destino)
+        end
+        for _, edicion in ipairs(ediciones) do
+            local ok, motivo = tt.apply_edit(ctx, edicion, 'la IA')
+            if not ok then
+                return notify('no se pudo escribir en la nota: ' .. motivo .. '. Vuelve a intentarlo.', WARN)
+            end
         end
         local guardada = tt.save_buffer(ctx.buf)
+        if r.added == 0 then
+            return notify('esas tarjetas ya estaban en la nota.' .. destino .. (guardada and '' or ' Guarda la nota (:w).'))
+        end
         notify(
             string.format(
-                '%d tarjeta%s añadida%s a la sección «Flashcards»%s.%s',
+                '%d tarjeta%s añadida%s a la sección «Flashcards»%s.%s%s',
                 r.added,
                 r.added == 1 and '' or 's',
                 r.added == 1 and '' or 's',
                 (r.skipped or 0) > 0 and string.format(' (%d ya existían)', r.skipped) or '',
+                destino,
                 guardada and '' or ' Guarda la nota (:w) para conservarlas.'
             )
         )
     end)
 end
+
+-- ---------------------------------------------------------------- mazos de Anki
+
+--- Elige el mazo de Anki: los que hay (de Anki si se puede abrir, los creados desde la interfaz y el del equipo) más
+--- «Crear un mazo nuevo». `cb(nombre)` recibe el mazo elegido; con `quitar` también se ofrece quitar el de la nota (cb('')).
+--- El mazo que se sugiere (el de la nota, el último elegido o el del equipo) va el primero de la lista.
+local function elegir_mazo(ctx, cb, quitar)
+    cli.run('anki-decks', { file = ctx.file, text = ctx.text }, function(err, d)
+        if err then
+            return fail(err)
+        end
+        if d.error and d.error ~= vim.NIL then
+            notify('no se pudo leer Anki (' .. (d.error.message or d.error.kind) .. '): uso la última lista de mazos que se conoce.', INFO)
+        end
+        local items = {}
+        local function agregar(o)
+            local etiquetas = {}
+            if o.current then
+                table.insert(etiquetas, 'mazo actual de la nota')
+            elseif o.name == d.preselected then
+                table.insert(etiquetas, 'sugerido')
+            end
+            if d.known and not o.inAnki then
+                table.insert(etiquetas, 'nuevo: se creará en Anki')
+            end
+            table.insert(items, { id = 'mazo', name = o.name, label = o.name .. (#etiquetas > 0 and ('  (' .. table.concat(etiquetas, ' · ') .. ')') or '') })
+        end
+        for _, o in ipairs(d.options) do
+            if o.name == d.preselected then
+                agregar(o)
+            end
+        end
+        for _, o in ipairs(d.options) do
+            if o.name ~= d.preselected then
+                agregar(o)
+            end
+        end
+        table.insert(items, { id = 'nuevo', label = '＋ Crear un mazo nuevo…' })
+        if quitar then
+            table.insert(items, { id = 'quitar', label = 'Quitar el mazo (las tarjetas irán al mazo del equipo)' })
+        end
+        ui.select(items, { prompt = 'Mazo de Anki para las flashcards de esta nota', format_item = etiqueta }, function(item)
+            if item.id == 'mazo' then
+                return cb(item.name)
+            elseif item.id == 'quitar' then
+                return cb('')
+            end
+            local function pedir()
+                ui.input({ prompt = 'Nombre del mazo nuevo (con :: para un submazo, p. ej. Programación::Java): ' }, function(v)
+                    cli.run('anki-deck-name', { file = ctx.file, name = v }, function(e2, r)
+                        if e2 then
+                            notify(e2.message or tostring(e2), WARN)
+                            return pedir()
+                        end
+                        if r.exists then
+                            notify('ese mazo ya existe: uso «' .. r.name .. '».')
+                        end
+                        cb(r.name)
+                    end)
+                end)
+            end
+            pedir()
+        end)
+    end)
+end
+
+--- ¿La nota ya tiene la propiedad `anki-deck` en su frontmatter?
+local function tiene_mazo(texto)
+    if texto:sub(1, 3) ~= '---' then
+        return false
+    end
+    local fin = texto:find('\n%-%-%-', 4)
+    return fin ~= nil and texto:sub(1, fin):find('\nanki%-deck:') ~= nil
+end
+
+--- Asocia la nota abierta a un mazo de Anki (elegir uno o crearlo) sin generar tarjetas.
+function M.deck(buf)
+    local ctx, why = tt.note_context(buf)
+    if not ctx then
+        return notify(why, WARN)
+    end
+    elegir_mazo(ctx, function(mazo)
+        cli.run('flashcards-deck', { file = ctx.file, text = ctx.text, deck = mazo == '' and vim.NIL or mazo }, function(err, r)
+            if err then
+                return fail(err)
+            end
+            if r.edit ~= nil and r.edit ~= vim.NIL then
+                local ok, motivo = tt.apply_edit(ctx, r.edit, 'la IA')
+                if not ok then
+                    return notify('no se pudo escribir en la nota: ' .. motivo .. '. Vuelve a intentarlo.', WARN)
+                end
+                tt.save_buffer(ctx.buf)
+            end
+            if mazo == '' then
+                return notify('la nota ya no tiene mazo; sus tarjetas irán al mazo del equipo.')
+            end
+            notify(string.format('las tarjetas de esta nota irán al mazo «%s» de Anki.', r.deck))
+        end)
+    end, tiene_mazo(ctx.text))
+end
+
 
 --- Cómo se describe la nota en los diálogos: tipo detectado e imágenes.
 local function describir(kind, lenguajes, imagenes)
@@ -261,7 +379,7 @@ local function generar(buf, opts)
                 end
             end
             if #elegidas > 0 then
-                M.write(ctx.buf, elegidas)
+                M.write(ctx.buf, elegidas, opts.deck)
             end
         end)
     end, { timeout = ESPERA_GENERAR })
@@ -347,15 +465,18 @@ function M.generate(buf, opts)
                 disponibles = { 'basic' }
             end
             elegir_tipos(info.types, disponibles, false, function(tipos)
-                local prompt = string.format('¿Cuántas tarjetas? (1-40) · %s · [%d]: ', describir(info.kind, info.languages, info.images), por_defecto)
-                ui.input({ prompt = prompt, default = tostring(por_defecto) }, function(v)
-                    local texto = vim.trim(v)
-                    local n = texto == '' and por_defecto or tonumber(texto)
-                    if not n or n % 1 ~= 0 or n < 1 or n > 40 then
-                        return notify('escribe un número entero entre 1 y 40.', WARN)
-                    end
-                    ui.input({ prompt = 'Tema o instrucciones (opcional, Enter = toda la nota): ' }, function(tema)
-                        generar(ctx.buf, { types = tipos, max = n, topic = vim.trim(tema) })
+                -- el mazo de Anki se elige (o se crea) antes de generar las tarjetas
+                elegir_mazo(ctx, function(mazo)
+                    local prompt = string.format('¿Cuántas tarjetas? (1-40) · %s · mazo «%s» · [%d]: ', describir(info.kind, info.languages, info.images), mazo, por_defecto)
+                    ui.input({ prompt = prompt, default = tostring(por_defecto) }, function(v)
+                        local texto = vim.trim(v)
+                        local n = texto == '' and por_defecto or tonumber(texto)
+                        if not n or n % 1 ~= 0 or n < 1 or n > 40 then
+                            return notify('escribe un número entero entre 1 y 40.', WARN)
+                        end
+                        ui.input({ prompt = 'Tema o instrucciones (opcional, Enter = toda la nota): ' }, function(tema)
+                            generar(ctx.buf, { types = tipos, max = n, topic = vim.trim(tema), deck = mazo })
+                        end)
                     end)
                 end)
             end)
@@ -812,6 +933,7 @@ function M.menu(buf)
             end
             local items = {
                 { id = 'generate', label = 'Generar flashcards de esta nota' },
+                { id = 'deck', label = 'Mazo de Anki de esta nota (elegir o crear)…' },
                 { id = 'anki', label = 'Enviar las flashcards de la bóveda a Anki' },
                 { id = 'settings', label = 'Ajustes: proveedor y modelo de IA, cantidad y tipos…' },
                 { id = 'key', label = 'Clave del proveedor de IA…' },
@@ -824,7 +946,7 @@ function M.menu(buf)
     end)
 end
 
-local SUBCOMANDOS = { 'generate', 'provider', 'model', 'random', 'anki', 'settings', 'key', 'endpoint', 'status' }
+local SUBCOMANDOS = { 'generate', 'deck', 'provider', 'model', 'random', 'anki', 'settings', 'key', 'endpoint', 'status' }
 
 function M.command(opts)
     local sub = (opts.fargs[1] or ''):lower()

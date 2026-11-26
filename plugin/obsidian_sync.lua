@@ -36,6 +36,26 @@ end, {
     end,
 })
 
+vim.api.nvim_create_user_command('Relations', function(opts)
+    require('obsidian_sync.relations').command(opts)
+end, {
+    nargs = '*',
+    desc = 'Muestra las relaciones de la nota abierta: NORTH, SOUTH, WEST, EAST y las notas asociadas',
+    complete = function()
+        return require('obsidian_sync.relations').subcommands
+    end,
+})
+
+vim.api.nvim_create_user_command('Diagram', function(opts)
+    require('obsidian_sync.relations').diagram_command(opts)
+end, {
+    nargs = '?',
+    desc = 'Abre en Obsidian el diagrama de relaciones de la nota (mapa mental, árboles, mapa conceptual)',
+    complete = function()
+        return require('obsidian_sync.relations').diagram_kinds
+    end,
+})
+
 vim.api.nvim_create_user_command('Flashcards', function(opts)
     local m = require('obsidian_sync')
     if not m._initialized() then
