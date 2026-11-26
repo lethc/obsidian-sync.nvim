@@ -24,6 +24,8 @@ M.defaults = {
     picker = 'auto',
     -- Ejecutable de Node.js
     node = 'node',
+    -- Ruta del CLI. nil: el que viene con el plugin (cli/obsidian-sync.mjs)
+    cli = nil,
     -- Preguntar por la fecha límite y por las etiquetas al crear una tarea
     ask_due = true,
     ask_tags = true,
@@ -502,6 +504,7 @@ function M.setup(opts)
     M.config = vim.tbl_deep_extend('force', vim.deepcopy(M.defaults), opts or {})
     pick.preferred = M.config.picker
     cli.node = M.config.node
+    cli.path = M.config.cli
     if M.config.enabled and M.config.keymap then
         vim.keymap.set('n', M.config.keymap, function()
             M.menu()

@@ -1,18 +1,22 @@
--- Llama al CLI de Node (cli/ticktick-cli.ts). Todo es asíncrono: Neovim no se bloquea mientras se espera a TickTick.
+-- Llama al CLI de Node (cli/obsidian-sync.mjs, empaquetado desde inkwell). Todo es asíncrono: Neovim no se bloquea mientras se espera a TickTick.
 -- El CLI recibe un objeto JSON por la entrada estándar y responde con una línea JSON.
 -- Los secretos viajan siempre por la entrada estándar, nunca por argumentos ni por variables de entorno.
 
 local M = {}
 
 M.node = 'node'
+-- Ruta del CLI. nil: el que viene con el plugin. Para desarrollar contra inkwell se puede indicar su
+-- cli/ticktick-cli.ts (opción "cli" o variable OBSIDIAN_SYNC_CLI).
+M.path = nil
 
---- Raíz del proyecto: este archivo es <raíz>/neovim/lua/obsidian_sync/ticktick/cli.lua
-local function repo_root()
-    return vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h:h:h:h:h')
+--- Raíz del plugin: este archivo es <raíz>/lua/obsidian_sync/ticktick/cli.lua
+local function plugin_root()
+    return vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h:h:h:h')
 end
 
 function M.script()
-    return repo_root() .. '/cli/ticktick-cli.ts'
+    local env = vim.env.OBSIDIAN_SYNC_CLI
+    return M.path or (env and env ~= '' and env) or (plugin_root() .. '/cli/obsidian-sync.mjs')
 end
 
 --- Ejecuta un comando. cb(err, data): err es { kind, message } o nil.
@@ -21,8 +25,12 @@ function M.run(command, input, cb, opts)
     if vim.fn.executable(M.node) ~= 1 then
         return cb({ kind = 'invalid', message = 'No se encontró Node.js (' .. M.node .. '). Instálalo o indica su ruta en la opción "node".' })
     end
+    local script = M.script()
+    if vim.fn.filereadable(script) ~= 1 then
+        return cb({ kind = 'invalid', message = 'No se encontró el CLI del plugin (' .. script .. ').' })
+    end
     local payload = vim.json.encode(input or vim.empty_dict())
-    local ok, err = pcall(vim.system, { M.node, M.script(), command }, { stdin = payload, text = true, timeout = (opts and opts.timeout) or 45000 }, function(res)
+    local ok, err = pcall(vim.system, { M.node, script, command }, { stdin = payload, text = true, timeout = (opts and opts.timeout) or 45000 }, function(res)
         vim.schedule(function()
             local linea
             for l in (res.stdout or ''):gmatch('[^\n]+') do
